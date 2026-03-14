@@ -1,0 +1,17 @@
+# Compiled binary
+piano
+*.o
+*.d
+
+# macOS
+.DS_Store
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+
+# IDE
+.vscode/
+.idea/
