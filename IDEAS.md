@@ -19,8 +19,8 @@ A backlog of fun improvements to pick up anytime.
 
 - [ ] **Live looper** — Record a 4-bar loop, then layer another instrument on top while the first loop plays back. Build up a whole song live.
 - [ ] **Chord mode** — Press one key to play a full chord (major, minor, 7th). Bottom row = chord roots, modifier key = chord type.
-- [ ] **Learn-to-play mode** — Terminal displays a note sequence, highlights the next note to press, scores your accuracy and timing.
-- [ ] **Web visualizer** — Local web server with a beautiful animated piano in the browser. Keys light up in real-time via WebSocket as you play.
+- [x] **Learn-to-play mode** — Terminal displays a note sequence, highlights the next note to press, scores your accuracy and timing.
+- [x] **Web visualizer** — Local web server with a beautiful animated piano in the browser. Keys light up in real-time via WebSocket as you play.
 - [ ] **Multi-keyboard jam** — Seize two Bluetooth keyboards separately. Two people play different instruments simultaneously.
 
 ## 🤪 Just For Fun
