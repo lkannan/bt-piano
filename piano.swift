@@ -1,11 +1,15 @@
 #!/usr/bin/env swift
 
-// Piano — Turn your Bluetooth keyboard into a piano
-// Usage: sudo swift piano.swift
-//
-// This app seizes the Logitech K380 Bluetooth keyboard so its keystrokes
-// are consumed exclusively by this process (no text is typed into macOS).
-// Audio is routed explicitly to the ZEB-ASTRA 20 Bluetooth speaker.
+// ╔══════════════════════════════════════════════════════════════════════════╗
+// ║  BT Piano — Turn any Bluetooth keyboard into a musical instrument      ║
+// ║  https://github.com/user/bt-piano                                      ║
+// ║                                                                        ║
+// ║  Usage:                                                                ║
+// ║    sudo ./piano                       Interactive device picker        ║
+// ║    sudo ./piano --list-keyboards      List HID keyboards               ║
+// ║    sudo ./piano --list-speakers       List audio output devices        ║
+// ║    sudo ./piano --keyboard 046D:B342 --speaker <uid>                   ║
+// ╚══════════════════════════════════════════════════════════════════════════╝
 
 import Foundation
 import IOKit
@@ -14,30 +18,168 @@ import AudioToolbox
 import CoreAudio
 import CoreMIDI
 
-// ─── Configuration ───────────────────────────────────────────────────────────
+// ─── MIDI Instrument Names (General MIDI Program Numbers) ────────────────────
 
-// Logitech Keyboard K380
-let targetVendorID  = 0x046D
-let targetProductID = 0xB342
+let instruments: [(UInt8, String)] = [
+    (0,   "🎹 Acoustic Grand Piano"),
+    (4,   "🎹 Electric Piano"),
+    (6,   "🎹 Harpsichord"),
+    (16,  "🎵 Drawbar Organ"),
+    (19,  "🎵 Church Organ"),
+    (24,  "🎸 Nylon Guitar"),
+    (25,  "🎸 Steel Guitar"),
+    (33,  "🎸 Electric Bass"),
+    (40,  "🎻 Violin"),
+    (46,  "🎻 Orchestral Harp"),
+    (48,  "🎺 String Ensemble"),
+    (56,  "🎺 Trumpet"),
+    (73,  "🎶 Flute"),
+    (80,  "🎶 Synth Lead (Square)"),
+    (88,  "🎶 Synth Pad (Fantasia)"),
+    (11,  "🎶 Vibraphone"),
+]
 
-// ZEB-ASTRA 20 Bluetooth Speaker UID
-let targetAudioOutputUID = "78-0A-DD-B7-86-B7:output"
+// ─── Config Persistence ──────────────────────────────────────────────────────
+
+struct AppConfig: Codable {
+    var vendorID: Int?
+    var productID: Int?
+    var speakerUID: String?
+    var instrumentIndex: Int?
+    var octaveShift: Int?
+}
+
+let configDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".config/bt-piano")
+let configFile = configDir.appendingPathComponent("config.json")
+
+func loadConfig() -> AppConfig? {
+    guard let data = try? Data(contentsOf: configFile),
+          let config = try? JSONDecoder().decode(AppConfig.self, from: data) else {
+        return nil
+    }
+    return config
+}
+
+func saveConfig(_ config: AppConfig) {
+    try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    if let data = try? JSONEncoder().encode(config) {
+        try? data.write(to: configFile)
+    }
+}
+
+// ─── Device Discovery ────────────────────────────────────────────────────────
+
+struct KeyboardInfo {
+    let vendorID: Int
+    let productID: Int
+    let name: String
+    let transport: String
+}
+
+struct AudioOutputInfo {
+    let deviceID: AudioDeviceID
+    let uid: String
+    let name: String
+}
+
+func discoverKeyboards() -> [KeyboardInfo] {
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+
+    // Match all keyboards
+    let matchDict: [String: Any] = [
+        kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+        kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
+    ]
+    IOHIDManagerSetDeviceMatching(manager, matchDict as CFDictionary)
+    IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+    IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+
+    // Give HID manager a moment to discover
+    CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.5, false)
+
+    guard let deviceSet = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+        IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        return []
+    }
+
+    var keyboards: [KeyboardInfo] = []
+    for device in deviceSet {
+        let vid  = IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? Int ?? 0
+        let pid  = IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int ?? 0
+        let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown"
+        let transport = IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String ?? "Unknown"
+        keyboards.append(KeyboardInfo(vendorID: vid, productID: pid, name: name, transport: transport))
+    }
+
+    IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    return keyboards.sorted { $0.name < $1.name }
+}
+
+func discoverAudioOutputs() -> [AudioOutputInfo] {
+    var propertySize: UInt32 = 0
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize)
+    let count = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
+    var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+    AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize, &deviceIDs)
+
+    var outputs: [AudioOutputInfo] = []
+    for deviceID in deviceIDs {
+        // Check if it has output streams
+        var outputSize: UInt32 = 0
+        var outputAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyDataSize(deviceID, &outputAddr, 0, nil, &outputSize)
+        guard outputSize > 0 else { continue }
+
+        // Get name
+        var nameSize: UInt32 = UInt32(MemoryLayout<CFString>.size)
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfName: CFString = "" as CFString
+        AudioObjectGetPropertyData(deviceID, &nameAddr, 0, nil, &nameSize, &cfName)
+
+        // Get UID
+        var uidSize: UInt32 = UInt32(MemoryLayout<CFString>.size)
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: CFString = "" as CFString
+        AudioObjectGetPropertyData(deviceID, &uidAddr, 0, nil, &uidSize, &cfUID)
+
+        outputs.append(AudioOutputInfo(deviceID: deviceID, uid: cfUID as String, name: cfName as String))
+    }
+    return outputs
+}
 
 // ─── Audio Engine ────────────────────────────────────────────────────────────
 
 class PianoAudioEngine {
-    var audioUnit: AudioUnit?
+    var synthUnit: AudioUnit?
     var graph: AUGraph?
+    var activeNotes: [UInt8: UInt8] = [:]
+    var currentInstrumentIndex: Int = 0
+    let speakerUID: String?
 
-    // Currently active notes (to allow key-up → note-off)
-    var activeNotes: [UInt8: UInt8] = [:]  // keyCode → midiNote
-
-    init() {
+    init(speakerUID: String?) {
+        self.speakerUID = speakerUID
         setupAudioGraph()
     }
 
     func setupAudioGraph() {
-        // Create AUGraph
         var graphRef: AUGraph?
         NewAUGraph(&graphRef)
         guard let g = graphRef else {
@@ -46,119 +188,98 @@ class PianoAudioEngine {
         }
         graph = g
 
-        // Add a MIDI synth node
+        // MIDI synth node
         var synthDesc = AudioComponentDescription(
             componentType: kAudioUnitType_MusicDevice,
             componentSubType: kAudioUnitSubType_DLSSynth,
             componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
+            componentFlags: 0, componentFlagsMask: 0
         )
         var synthNode = AUNode()
         AUGraphAddNode(g, &synthDesc, &synthNode)
 
-        // Add an output node
+        // HAL output node (allows explicit device routing)
         var outputDesc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
             componentSubType: kAudioUnitSubType_HALOutput,
             componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
+            componentFlags: 0, componentFlagsMask: 0
         )
         var outputNode = AUNode()
         AUGraphAddNode(g, &outputDesc, &outputNode)
 
-        // Connect synth → output
         AUGraphConnectNodeInput(g, synthNode, 0, outputNode, 0)
-
-        // Open graph (instantiates Audio Units)
         AUGraphOpen(g)
 
-        // Get the output AudioUnit so we can set its device
+        // Route output to specific speaker if requested
         var outputUnit: AudioUnit?
         AUGraphNodeInfo(g, outputNode, nil, &outputUnit)
-
-        // Route output to the Bluetooth speaker
-        if let unit = outputUnit {
-            setOutputDevice(unit: unit, uid: targetAudioOutputUID)
+        if let unit = outputUnit, let uid = speakerUID, uid != "default" {
+            routeToDevice(unit: unit, uid: uid)
+        } else {
+            print("🔊 Using system default audio output")
         }
 
-        // Get the synth AudioUnit
-        var synthUnit: AudioUnit?
+        // Get synth unit
         AUGraphNodeInfo(g, synthNode, nil, &synthUnit)
-        audioUnit = synthUnit
 
-        // Set to Grand Piano (Program 0 on Channel 0)
-        if let synth = synthUnit {
-            MusicDeviceMIDIEvent(synth, 0xC0, 0, 0, 0)  // Program Change → Acoustic Grand Piano
-        }
+        // Set initial instrument
+        setInstrument(index: 0)
 
-        // Initialise and start
         AUGraphInitialize(g)
         AUGraphStart(g)
-
-        print("🎹 Audio engine started (output → \(targetAudioOutputUID))")
     }
 
-    func setOutputDevice(unit: AudioUnit, uid: String) {
-        // Find the AudioDeviceID that matches the given UID
-        var propertySize: UInt32 = 0
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize
-        )
-        let count = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
-        var devices = [AudioDeviceID](repeating: 0, count: count)
-        AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &propertySize, &devices
-        )
-
-        for deviceID in devices {
-            var uidSize: UInt32 = UInt32(MemoryLayout<CFString>.size)
-            var uidAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceUID,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var cfUID: CFString = "" as CFString
-            AudioObjectGetPropertyData(deviceID, &uidAddr, 0, nil, &uidSize, &cfUID)
-
-            if (cfUID as String) == uid {
-                var devID = deviceID
+    func routeToDevice(unit: AudioUnit, uid: String) {
+        let outputs = discoverAudioOutputs()
+        for output in outputs {
+            if output.uid == uid {
+                var devID = output.deviceID
                 let status = AudioUnitSetProperty(
-                    unit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &devID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                    unit, kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global, 0,
+                    &devID, UInt32(MemoryLayout<AudioDeviceID>.size)
                 )
                 if status == noErr {
-                    print("🔊 Audio output routed to device: \(uid) (ID: \(deviceID))")
+                    print("🔊 Audio routed to: \(output.name) (\(uid))")
                 } else {
-                    print("⚠️  Failed to set output device (status: \(status)). Falling back to default.")
+                    print("⚠️  Failed to route audio (error \(status)). Using default.")
                 }
                 return
             }
         }
-        print("⚠️  Bluetooth speaker '\(uid)' not found. Using default audio output.")
+        print("⚠️  Speaker '\(uid)' not found. Using default audio output.")
     }
 
+    func setInstrument(index: Int) {
+        guard let synth = synthUnit else { return }
+        let clamped = ((index % instruments.count) + instruments.count) % instruments.count
+        currentInstrumentIndex = clamped
+        let program = instruments[clamped].0
+        MusicDeviceMIDIEvent(synth, 0xC0, UInt32(program), 0, 0)
+        print("🎵 Instrument: \(instruments[clamped].1)")
+    }
+
+    func nextInstrument() { setInstrument(index: currentInstrumentIndex + 1) }
+    func prevInstrument() { setInstrument(index: currentInstrumentIndex - 1) }
+
     func noteOn(midiNote: UInt8, velocity: UInt8 = 100) {
-        guard let synth = audioUnit else { return }
+        guard let synth = synthUnit else { return }
         MusicDeviceMIDIEvent(synth, 0x90, UInt32(midiNote), UInt32(velocity), 0)
     }
 
     func noteOff(midiNote: UInt8) {
-        guard let synth = audioUnit else { return }
+        guard let synth = synthUnit else { return }
         MusicDeviceMIDIEvent(synth, 0x80, UInt32(midiNote), 0, 0)
     }
 
+    func allNotesOff() {
+        for (_, note) in activeNotes { noteOff(midiNote: note) }
+        activeNotes.removeAll()
+    }
+
     func cleanup() {
+        allNotesOff()
         if let g = graph {
             AUGraphStop(g)
             AUGraphUninitialize(g)
@@ -168,137 +289,152 @@ class PianoAudioEngine {
     }
 }
 
-// ─── Key Mapping (QWERTY → Piano Notes) ─────────────────────────────────────
-//
-// We map two rows of the keyboard to roughly two octaves of a piano.
-// Bottom row (Z–M)  = C3–B3  (lower octave)
-// Middle row (A–L)  = C4–B4  (middle C octave)
-// Top row    (Q–P)  = C5–B5  (upper octave)
-// Number row (1–0)  = C6–A6  (highest octave)
-//
-// HID Usage IDs for standard keys:
-//   a=0x04, b=0x05, c=0x06, ... z=0x1D
-//   1=0x1E, 2=0x1F, ... 0=0x27
-//   comma=0x36, period=0x37, slash=0x38
-//   semicolon=0x33, apostrophe=0x34
-//   leftbracket=0x2F, rightbracket=0x30
-//   minus=0x2D, equal=0x2E
+// ─── Key Mapping ─────────────────────────────────────────────────────────────
 
-let keyToMIDI: [UInt32: UInt8] = [
-    // ── Bottom row: Z X C V B N M , . / → C3 to A3 (white keys) ──
-    0x1D: 48,   // Z  → C3
-    0x1B: 49,   // X  → C#3
-    0x06: 50,   // C  → D3
-    0x19: 51,   // V  → D#3
-    0x05: 52,   // B  → E3
-    0x11: 53,   // N  → F3
-    0x10: 54,   // M  → F#3
-    0x36: 55,   // ,  → G3
-    0x37: 56,   // .  → G#3
-    0x38: 57,   // /  → A3
+// Base mapping: QWERTY → chromatic semitones relative to C of the octave
+// Bottom row  (Z–/)       → C3–A3   (octave 3)
+// Middle row  (A–')       → C4–A#4  (octave 4, Middle C)
+// Top row     (Q–])       → C5–B5   (octave 5)
+// Number row  (1–=)       → C6–B6   (octave 6)
 
-    // ── Middle row: A S D F G H J K L ; ' → C4 to B4 ──
-    0x04: 60,   // A  → C4  (Middle C)
-    0x16: 61,   // S  → C#4
-    0x07: 62,   // D  → D4
-    0x09: 63,   // F  → D#4
-    0x0A: 64,   // G  → E4
-    0x0B: 65,   // H  → F4
-    0x0D: 66,   // J  → F#4
-    0x0E: 67,   // K  → G4
-    0x0F: 68,   // L  → G#4
-    0x33: 69,   // ;  → A4
-    0x34: 70,   // '  → A#4
+let baseKeyToSemitone: [UInt32: (Int, Int)] = [  // (octave offset from base, semitone)
+    // Bottom row: octave 0
+    0x1D: (0, 0),   // Z  → C
+    0x1B: (0, 1),   // X  → C#
+    0x06: (0, 2),   // C  → D
+    0x19: (0, 3),   // V  → D#
+    0x05: (0, 4),   // B  → E
+    0x11: (0, 5),   // N  → F
+    0x10: (0, 6),   // M  → F#
+    0x36: (0, 7),   // ,  → G
+    0x37: (0, 8),   // .  → G#
+    0x38: (0, 9),   // /  → A
 
-    // ── Top row: Q W E R T Y U I O P [ ] → C5 to B5 ──
-    0x14: 72,   // Q  → C5
-    0x1A: 73,   // W  → C#5
-    0x08: 74,   // E  → D5
-    0x15: 75,   // R  → D#5
-    0x17: 76,   // T  → E5
-    0x1C: 77,   // Y  → F5
-    0x18: 78,   // U  → F#5
-    0x0C: 79,   // I  → G5
-    0x12: 80,   // O  → G#5
-    0x13: 81,   // P  → A5
-    0x2F: 82,   // [  → A#5
-    0x30: 83,   // ]  → B5
+    // Middle row: octave 1
+    0x04: (1, 0),   // A  → C
+    0x16: (1, 1),   // S  → C#
+    0x07: (1, 2),   // D  → D
+    0x09: (1, 3),   // F  → D#
+    0x0A: (1, 4),   // G  → E
+    0x0B: (1, 5),   // H  → F
+    0x0D: (1, 6),   // J  → F#
+    0x0E: (1, 7),   // K  → G
+    0x0F: (1, 8),   // L  → G#
+    0x33: (1, 9),   // ;  → A
+    0x34: (1, 10),  // '  → A#
 
-    // ── Number row: 1 2 3 4 5 6 7 8 9 0 - = → C6 to B6 ──
-    0x1E: 84,   // 1  → C6
-    0x1F: 85,   // 2  → C#6
-    0x20: 86,   // 3  → D6
-    0x21: 87,   // 4  → D#6
-    0x22: 88,   // 5  → E6
-    0x23: 89,   // 6  → F6
-    0x24: 90,   // 7  → F#6
-    0x25: 91,   // 8  → G6
-    0x26: 92,   // 9  → G#6
-    0x27: 93,   // 0  → A6
-    0x2D: 94,   // -  → A#6
-    0x2E: 95,   // =  → B6
+    // Top row: octave 2
+    0x14: (2, 0),   // Q  → C
+    0x1A: (2, 1),   // W  → C#
+    0x08: (2, 2),   // E  → D
+    0x15: (2, 3),   // R  → D#
+    0x17: (2, 4),   // T  → E
+    0x1C: (2, 5),   // Y  → F
+    0x18: (2, 6),   // U  → F#
+    0x0C: (2, 7),   // I  → G
+    0x12: (2, 8),   // O  → G#
+    0x13: (2, 9),   // P  → A
+    0x2F: (2, 10),  // [  → A#
+    0x30: (2, 11),  // ]  → B
+
+    // Number row: octave 3
+    0x1E: (3, 0),   // 1  → C
+    0x1F: (3, 1),   // 2  → C#
+    0x20: (3, 2),   // 3  → D
+    0x21: (3, 3),   // 4  → D#
+    0x22: (3, 4),   // 5  → E
+    0x23: (3, 5),   // 6  → F
+    0x24: (3, 6),   // 7  → F#
+    0x25: (3, 7),   // 8  → G
+    0x26: (3, 8),   // 9  → G#
+    0x27: (3, 9),   // 0  → A
+    0x2D: (3, 10),  // -  → A#
+    0x2E: (3, 11),  // =  → B
 ]
 
-// Friendly names for display
-let midiNoteNames: [UInt8: String] = [
-    48: "C3", 49: "C#3", 50: "D3", 51: "D#3", 52: "E3", 53: "F3",
-    54: "F#3", 55: "G3", 56: "G#3", 57: "A3",
-    60: "C4", 61: "C#4", 62: "D4", 63: "D#4", 64: "E4", 65: "F4",
-    66: "F#4", 67: "G4", 68: "G#4", 69: "A4", 70: "A#4",
-    72: "C5", 73: "C#5", 74: "D5", 75: "D#5", 76: "E5", 77: "F5",
-    78: "F#5", 79: "G5", 80: "G#5", 81: "A5", 82: "A#5", 83: "B5",
-    84: "C6", 85: "C#6", 86: "D6", 87: "D#6", 88: "E6", 89: "F6",
-    90: "F#6", 91: "G6", 92: "G#6", 93: "A6", 94: "A#6", 95: "B6",
-]
+// Special keys (HID usage IDs)
+let KEY_ESC: UInt32        = 0x29
+let KEY_F1: UInt32         = 0x3A
+let KEY_F2: UInt32         = 0x3B
+let KEY_F3: UInt32         = 0x3C
+let KEY_F4: UInt32         = 0x3D
+let KEY_F5: UInt32         = 0x3E
+let KEY_F6: UInt32         = 0x3F
+let KEY_F7: UInt32         = 0x40
+let KEY_F8: UInt32         = 0x41
+let KEY_ARROW_RIGHT: UInt32 = 0x4F
+let KEY_ARROW_LEFT: UInt32  = 0x50
+let KEY_ARROW_DOWN: UInt32  = 0x51
+let KEY_ARROW_UP: UInt32    = 0x52
+let KEY_SPACE: UInt32       = 0x2C
 
-// ─── HID Keyboard Seizing ────────────────────────────────────────────────────
+let noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+func midiNoteToName(_ note: UInt8) -> String {
+    let octave = Int(note) / 12 - 1
+    let semitone = Int(note) % 12
+    return "\(noteNames[semitone])\(octave)"
+}
+
+// ─── Controller ──────────────────────────────────────────────────────────────
 
 class KeyboardPianoController {
     let engine: PianoAudioEngine
     let manager: IOHIDManager
+    let keyboardName: String
+    let speakerName: String
     var pressedKeys: Set<UInt32> = []
+    var baseOctave: Int = 3    // Bottom row starts at C3 by default
+    var isRunning = true
 
-    init() {
-        engine = PianoAudioEngine()
+    init(vendorID: Int, productID: Int, speakerUID: String?, keyboardName: String, speakerName: String) {
+        self.keyboardName = keyboardName
+        self.speakerName = speakerName
+        engine = PianoAudioEngine(speakerUID: speakerUID)
         manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
 
-        // Match only the Logitech K380 keyboard
         let matchDict: [String: Any] = [
-            kIOHIDVendorIDKey as String: targetVendorID,
-            kIOHIDProductIDKey as String: targetProductID,
+            kIOHIDVendorIDKey as String: vendorID,
+            kIOHIDProductIDKey as String: productID,
         ]
         IOHIDManagerSetDeviceMatching(manager, matchDict as CFDictionary)
-
-        // Schedule on the current run loop
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
 
-        // Open with exclusive (seize) access — requires sudo
         let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
         if openResult != kIOReturnSuccess {
-            print("❌ Failed to seize keyboard (code: \(openResult)).")
-            print("   Make sure you run with: sudo swift piano.swift")
+            print("")
+            print("❌ Failed to seize keyboard (error: \(openResult))")
+            print("")
+            if openResult == IOReturn(bitPattern: 0xE00002C1) { // kIOReturnNotPrivileged
+                print("   This app needs root access to exclusively capture the keyboard.")
+                print("   Please run with:  sudo ./piano")
+            } else {
+                print("   The keyboard may not be connected or may be in use by another app.")
+                print("   Try disconnecting and reconnecting the keyboard, then run again.")
+            }
+            print("")
             exit(1)
         }
 
-        print("⌨️  Keyboard K380 seized successfully!")
+        print("⌨️  Keyboard seized: \(keyboardName)")
 
-        // Register input callback
+        // Register callbacks
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterInputValueCallback(manager, { context, result, sender, value in
             guard let ctx = context else { return }
-            let controller = Unmanaged<KeyboardPianoController>.fromOpaque(ctx).takeUnretainedValue()
-            controller.handleInput(value: value)
-        }, context)
-
-        // Register device matched / removed callbacks for logging
-        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, sender, device in
-            let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown"
-            print("✅ Device connected: \(product)")
+            let ctrl = Unmanaged<KeyboardPianoController>.fromOpaque(ctx).takeUnretainedValue()
+            ctrl.handleInput(value: value)
         }, context)
 
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, result, sender, device in
             let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown"
-            print("🔌 Device disconnected: \(product)")
+            print("\n🔌 Keyboard disconnected: \(product)")
+            print("   Reconnect the keyboard or press Ctrl+C to quit.")
+        }, context)
+
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, sender, device in
+            let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown"
+            print("✅ Keyboard reconnected: \(product)")
         }, context)
     }
 
@@ -308,65 +444,357 @@ class KeyboardPianoController {
         let usage = IOHIDElementGetUsage(element)
         let pressed = IOHIDValueGetIntegerValue(value)
 
-        // Only handle keyboard keys (usage page 0x07)
-        guard usagePage == 0x07 else { return }
-        guard usage > 0 && usage < 256 else { return }
-
+        guard usagePage == 0x07, usage > 0, usage < 256 else { return }
         let keyCode = UInt32(usage)
 
         if pressed != 0 {
-            // Key down
-            guard !pressedKeys.contains(keyCode) else { return }  // Ignore key repeat
+            guard !pressedKeys.contains(keyCode) else { return }
             pressedKeys.insert(keyCode)
-
-            if let midiNote = keyToMIDI[keyCode] {
-                let noteName = midiNoteNames[midiNote] ?? "?"
-                print("🎵 \(noteName) (MIDI \(midiNote))")
-                engine.noteOn(midiNote: midiNote)
-                engine.activeNotes[UInt8(keyCode)] = midiNote
-            }
+            handleKeyDown(keyCode)
         } else {
-            // Key up
             pressedKeys.remove(keyCode)
-
-            if let midiNote = engine.activeNotes.removeValue(forKey: UInt8(keyCode)) {
-                engine.noteOff(midiNote: midiNote)
-            }
+            handleKeyUp(keyCode)
         }
     }
 
+    func handleKeyDown(_ keyCode: UInt32) {
+        // ─── Special keys ───
+        switch keyCode {
+        case KEY_ARROW_UP:
+            if baseOctave < 6 {
+                engine.allNotesOff()
+                baseOctave += 1
+                print("⬆️  Octave shift: base = C\(baseOctave)")
+            }
+            return
+        case KEY_ARROW_DOWN:
+            if baseOctave > 0 {
+                engine.allNotesOff()
+                baseOctave -= 1
+                print("⬇️  Octave shift: base = C\(baseOctave)")
+            }
+            return
+        case KEY_ARROW_RIGHT:
+            engine.nextInstrument()
+            return
+        case KEY_ARROW_LEFT:
+            engine.prevInstrument()
+            return
+        case KEY_SPACE:
+            engine.allNotesOff()
+            print("🔇 All notes off (damper)")
+            return
+        case KEY_ESC:
+            printHelp()
+            return
+        case KEY_F1...KEY_F8:
+            let idx = Int(keyCode - KEY_F1)
+            if idx < instruments.count {
+                engine.setInstrument(index: idx)
+            }
+            return
+        default:
+            break
+        }
+
+        // ─── Musical keys ───
+        if let (octaveOffset, semitone) = baseKeyToSemitone[keyCode] {
+            let midiNote = UInt8(clamping: (baseOctave + octaveOffset) * 12 + semitone + 12)
+            guard midiNote <= 127 else { return }
+            let name = midiNoteToName(midiNote)
+            print("🎵 \(name) (MIDI \(midiNote))")
+            engine.noteOn(midiNote: midiNote)
+            engine.activeNotes[UInt8(keyCode)] = midiNote
+        }
+    }
+
+    func handleKeyUp(_ keyCode: UInt32) {
+        if let midiNote = engine.activeNotes.removeValue(forKey: UInt8(keyCode)) {
+            engine.noteOff(midiNote: midiNote)
+        }
+    }
+
+    func printHelp() {
+        print("")
+        print("┌─────────────── Help ───────────────┐")
+        print("│  ← →     Change instrument         │")
+        print("│  ↑ ↓     Shift octave up/down       │")
+        print("│  F1–F8   Quick instrument select     │")
+        print("│  Space   All notes off (damper)      │")
+        print("│  Esc     Show this help              │")
+        print("│  Ctrl+C  Quit (on Mac keyboard)      │")
+        print("└─────────────────────────────────────┘")
+        print("")
+    }
+
     func run() {
+        let instName = instruments[engine.currentInstrumentIndex].1
         print("")
         print("╔══════════════════════════════════════════════════════════════╗")
-        print("║               🎹  BLUETOOTH KEYBOARD PIANO  🎹             ║")
+        print("║              🎹  BLUETOOTH KEYBOARD PIANO  🎹              ║")
         print("╠══════════════════════════════════════════════════════════════╣")
-        print("║  Your Logitech K380 is now a piano!                        ║")
         print("║                                                            ║")
-        print("║  Layout:                                                   ║")
-        print("║    Number row (1-0, -, =) → Octave 6  (highest)            ║")
-        print("║    Top row    (Q-P, [, ]) → Octave 5                       ║")
-        print("║    Middle row (A-L, ;, ') → Octave 4  (middle C)           ║")
-        print("║    Bottom row (Z-/)       → Octave 3  (lowest)             ║")
+        print("║  Keyboard : \(pad(keyboardName, 44))║")
+        print("║  Speaker  : \(pad(speakerName, 44))║")
+        print("║  Sound    : \(pad(instName, 44))║")
+        print("║  Octave   : C\(baseOctave) (use ↑↓ to shift)                      ║")
         print("║                                                            ║")
-        print("║  Your Mac keyboard is unaffected — keep typing normally!    ║")
-        print("║  Audio output → ZEB-ASTRA 20 (Bluetooth speaker)           ║")
+        print("║  ── Key Layout ──────────────────────────────────────────  ║")
+        print("║  Number row (1–=)    Octave \(baseOctave+3)                           ║")
+        print("║  Top row    (Q–])    Octave \(baseOctave+2)                           ║")
+        print("║  Middle row (A–')    Octave \(baseOctave+1)  ← Middle C               ║")
+        print("║  Bottom row (Z–/)    Octave \(baseOctave)                             ║")
         print("║                                                            ║")
-        print("║  Press Ctrl+C (on your Mac keyboard) to quit.              ║")
+        print("║  ← → Change instrument  │  ↑ ↓ Shift octave              ║")
+        print("║  Space = Damper (mute)   │  Esc = Help                    ║")
+        print("║  Ctrl+C on Mac keyboard to quit                           ║")
+        print("║                                                            ║")
         print("╚══════════════════════════════════════════════════════════════╝")
         print("")
 
-        // Handle Ctrl+C gracefully
-        signal(SIGINT) { _ in
-            print("\n👋 Stopping piano... Bye!")
+        // Graceful shutdown
+        signal(SIGINT) { [/* capture nothing, static context */] _ in
+            print("\n👋 Releasing keyboard and stopping audio... Bye!")
+            // Note: we can't reference `self` in a C signal handler,
+            // but exit() will trigger cleanup via atexit or OS resource reclaim.
             exit(0)
         }
 
-        // Run the event loop
         CFRunLoopRun()
     }
 }
 
+func pad(_ str: String, _ width: Int) -> String {
+    if str.count >= width { return String(str.prefix(width)) }
+    return str + String(repeating: " ", count: width - str.count)
+}
+
+// ─── CLI Parsing & Interactive Picker ────────────────────────────────────────
+
+func printUsage() {
+    print("""
+    
+    Usage: sudo ./piano [options]
+
+    Options:
+      --list-keyboards        List all connected HID keyboards
+      --list-speakers         List all audio output devices
+      --keyboard <VID:PID>    Specify keyboard by Vendor:Product ID (hex)
+      --speaker <UID>         Specify speaker by audio device UID
+      --speaker default       Use the system default audio output
+      --help                  Show this help message
+    
+    Examples:
+      sudo ./piano                                    # Interactive picker
+      sudo ./piano --keyboard 046D:B342               # Specific keyboard, default speaker
+      sudo ./piano --keyboard 046D:B342 --speaker 78-0A-DD-B7-86-B7:output
+    
+    First run will save your choices to ~/.config/bt-piano/config.json
+    Subsequent runs will reuse saved config (override with flags).
+    """)
+}
+
+func interactivePickKeyboard(_ keyboards: [KeyboardInfo]) -> KeyboardInfo? {
+    // Filter to likely external keyboards (not internal)
+    let external = keyboards.filter {
+        !$0.name.lowercased().contains("internal") &&
+        !$0.name.lowercased().contains("trackpad") &&
+        $0.transport.lowercased() != "fifo"
+    }
+    let list = external.isEmpty ? keyboards : external
+
+    if list.isEmpty {
+        print("❌ No keyboards found. Make sure your Bluetooth keyboard is connected.")
+        return nil
+    }
+
+    if list.count == 1 {
+        print("Found keyboard: \(list[0].name)")
+        return list[0]
+    }
+
+    print("\n🔍 Available keyboards:\n")
+    for (i, kb) in list.enumerated() {
+        let vidStr = String(format: "%04X", kb.vendorID)
+        let pidStr = String(format: "%04X", kb.productID)
+        print("  [\(i + 1)] \(kb.name)  (VID:\(vidStr) PID:\(pidStr), \(kb.transport))")
+    }
+    print("")
+    print("  Select keyboard (1–\(list.count)): ", terminator: "")
+
+    if let input = readLine(), let choice = Int(input), choice >= 1, choice <= list.count {
+        return list[choice - 1]
+    }
+    print("Invalid selection.")
+    return nil
+}
+
+func interactivePickSpeaker(_ outputs: [AudioOutputInfo]) -> (String, String)? {
+    if outputs.isEmpty {
+        print("❌ No audio output devices found.")
+        return nil
+    }
+
+    print("\n🔍 Available audio outputs:\n")
+    print("  [0] System default output")
+    for (i, out) in outputs.enumerated() {
+        print("  [\(i + 1)] \(out.name)  (UID: \(out.uid))")
+    }
+    print("")
+    print("  Select speaker (0–\(outputs.count)): ", terminator: "")
+
+    if let input = readLine(), let choice = Int(input), choice >= 0, choice <= outputs.count {
+        if choice == 0 {
+            return ("default", "System Default")
+        }
+        let selected = outputs[choice - 1]
+        return (selected.uid, selected.name)
+    }
+    print("Invalid selection.")
+    return nil
+}
+
 // ─── Main ────────────────────────────────────────────────────────────────────
 
-let controller = KeyboardPianoController()
+let args = CommandLine.arguments
+
+// --help
+if args.contains("--help") || args.contains("-h") {
+    printUsage()
+    exit(0)
+}
+
+// --list-keyboards
+if args.contains("--list-keyboards") {
+    let keyboards = discoverKeyboards()
+    if keyboards.isEmpty {
+        print("No HID keyboards found.")
+    } else {
+        print("\n🔍 Connected keyboards:\n")
+        for kb in keyboards {
+            let vidStr = String(format: "%04X", kb.vendorID)
+            let pidStr = String(format: "%04X", kb.productID)
+            print("  • \(kb.name)  VID:\(vidStr) PID:\(pidStr)  Transport:\(kb.transport)")
+        }
+        print("")
+        print("Use:  sudo ./piano --keyboard \(String(format: "%04X:%04X", keyboards[0].vendorID, keyboards[0].productID))")
+    }
+    exit(0)
+}
+
+// --list-speakers
+if args.contains("--list-speakers") {
+    let outputs = discoverAudioOutputs()
+    if outputs.isEmpty {
+        print("No audio output devices found.")
+    } else {
+        print("\n🔍 Audio output devices:\n")
+        for out in outputs {
+            print("  • \(out.name)  UID: \(out.uid)")
+        }
+        print("")
+        print("Use:  sudo ./piano --speaker \(outputs[0].uid)")
+    }
+    exit(0)
+}
+
+// Parse --keyboard and --speaker flags
+var cliVendorID: Int?
+var cliProductID: Int?
+var cliSpeakerUID: String?
+var cliKeyboardName: String?
+var cliSpeakerName: String?
+
+for i in 0..<args.count {
+    if args[i] == "--keyboard" && i + 1 < args.count {
+        let parts = args[i + 1].split(separator: ":")
+        if parts.count == 2, let vid = Int(parts[0], radix: 16), let pid = Int(parts[1], radix: 16) {
+            cliVendorID = vid
+            cliProductID = pid
+        } else {
+            print("❌ Invalid keyboard format. Use VID:PID in hex, e.g. 046D:B342")
+            exit(1)
+        }
+    }
+    if args[i] == "--speaker" && i + 1 < args.count {
+        cliSpeakerUID = args[i + 1]
+    }
+}
+
+// Load saved config as fallback
+let savedConfig = loadConfig()
+
+// Determine keyboard
+var finalVendorID: Int
+var finalProductID: Int
+var finalKeyboardName: String
+
+if let vid = cliVendorID, let pid = cliProductID {
+    finalVendorID = vid
+    finalProductID = pid
+    // Look up name
+    let keyboards = discoverKeyboards()
+    finalKeyboardName = keyboards.first(where: { $0.vendorID == vid && $0.productID == pid })?.name ?? "Custom Keyboard"
+} else if let vid = savedConfig?.vendorID, let pid = savedConfig?.productID {
+    finalVendorID = vid
+    finalProductID = pid
+    let keyboards = discoverKeyboards()
+    finalKeyboardName = keyboards.first(where: { $0.vendorID == vid && $0.productID == pid })?.name ?? "Saved Keyboard"
+    print("📋 Using saved keyboard config: \(finalKeyboardName) (\(String(format: "%04X:%04X", vid, pid)))")
+} else {
+    // Interactive picker
+    let keyboards = discoverKeyboards()
+    guard let selected = interactivePickKeyboard(keyboards) else { exit(1) }
+    finalVendorID = selected.vendorID
+    finalProductID = selected.productID
+    finalKeyboardName = selected.name
+}
+
+// Determine speaker
+var finalSpeakerUID: String?
+var finalSpeakerName: String
+
+if let uid = cliSpeakerUID {
+    finalSpeakerUID = uid
+    if uid == "default" {
+        finalSpeakerName = "System Default"
+    } else {
+        let outputs = discoverAudioOutputs()
+        finalSpeakerName = outputs.first(where: { $0.uid == uid })?.name ?? uid
+    }
+} else if let uid = savedConfig?.speakerUID {
+    finalSpeakerUID = uid
+    if uid == "default" {
+        finalSpeakerName = "System Default"
+    } else {
+        let outputs = discoverAudioOutputs()
+        finalSpeakerName = outputs.first(where: { $0.uid == uid })?.name ?? uid
+    }
+    print("📋 Using saved speaker config: \(finalSpeakerName)")
+} else {
+    // Interactive picker
+    let outputs = discoverAudioOutputs()
+    guard let (uid, name) = interactivePickSpeaker(outputs) else { exit(1) }
+    finalSpeakerUID = uid
+    finalSpeakerName = name
+}
+
+// Save config for next time
+let newConfig = AppConfig(
+    vendorID: finalVendorID,
+    productID: finalProductID,
+    speakerUID: finalSpeakerUID,
+    instrumentIndex: 0,
+    octaveShift: 3
+)
+saveConfig(newConfig)
+
+// Launch!
+let controller = KeyboardPianoController(
+    vendorID: finalVendorID,
+    productID: finalProductID,
+    speakerUID: finalSpeakerUID,
+    keyboardName: finalKeyboardName,
+    speakerName: finalSpeakerName
+)
 controller.run()
