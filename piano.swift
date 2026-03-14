@@ -17,6 +17,7 @@ import IOKit.hid
 import AudioToolbox
 import CoreAudio
 import CoreMIDI
+import Network
 
 // ─── MIDI Instrument Names (General MIDI Program Numbers) ────────────────────
 
@@ -289,6 +290,162 @@ class PianoAudioEngine {
     }
 }
 
+// ─── Web Visualizer Server ───────────────────────────────────────────────────
+
+class WebVisualizerServer {
+    let port: UInt16
+    var listener: NWListener?
+    var sseClients: [NWConnection] = []
+    let queue = DispatchQueue(label: "web-server", qos: .userInteractive)
+    let webDir: String
+
+    init(port: UInt16 = 8888) {
+        self.port = port
+        // Resolve web directory relative to the binary's location
+        let binaryPath = CommandLine.arguments[0]
+        let binaryDir = (binaryPath as NSString).deletingLastPathComponent
+        self.webDir = binaryDir + "/web"
+    }
+
+    func start() {
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+        } catch {
+            print("⚠️  Web visualizer failed to start: \(error)")
+            return
+        }
+
+        listener?.newConnectionHandler = { [weak self] connection in
+            self?.handleConnection(connection)
+        }
+
+        listener?.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                print("🌐 Web visualizer: http://localhost:\(self.port)")
+            case .failed(let error):
+                print("⚠️  Web server error: \(error)")
+            default:
+                break
+            }
+        }
+
+        listener?.start(queue: queue)
+    }
+
+    func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, error in
+            guard let self = self, let data = data, error == nil else { return }
+            let request = String(data: data, encoding: .utf8) ?? ""
+            self.routeRequest(request, connection: connection)
+        }
+    }
+
+    func routeRequest(_ request: String, connection: NWConnection) {
+        let lines = request.split(separator: "\r\n")
+        guard let requestLine = lines.first else { return }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let path = String(parts[1])
+
+        if path == "/events" {
+            handleSSE(connection: connection)
+        } else {
+            handleHTTP(path: path, connection: connection)
+        }
+    }
+
+    func handleHTTP(path: String, connection: NWConnection) {
+        var filePath = path == "/" ? "/index.html" : path
+        let fullPath = webDir + filePath
+
+        guard FileManager.default.fileExists(atPath: fullPath),
+              let fileData = try? Data(contentsOf: URL(fileURLWithPath: fullPath)) else {
+            let body = "404 Not Found"
+            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.count)\r\n\r\n\(body)"
+            sendAndClose(response, connection: connection)
+            return
+        }
+
+        let contentType: String
+        if fullPath.hasSuffix(".html") { contentType = "text/html; charset=utf-8" }
+        else if fullPath.hasSuffix(".css") { contentType = "text/css" }
+        else if fullPath.hasSuffix(".js") { contentType = "application/javascript" }
+        else { contentType = "application/octet-stream" }
+
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(fileData.count)\r\nCache-Control: no-cache\r\n\r\n"
+        var responseData = header.data(using: .utf8)!
+        responseData.append(fileData)
+
+        connection.send(content: responseData, completion: .contentProcessed({ _ in
+            connection.cancel()
+        }))
+    }
+
+    func handleSSE(connection: NWConnection) {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        connection.send(content: header.data(using: .utf8), completion: .contentProcessed({ [weak self] error in
+            guard error == nil else { return }
+            self?.queue.async {
+                self?.sseClients.append(connection)
+            }
+        }))
+
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .cancelled = state {
+                self?.queue.async {
+                    self?.sseClients.removeAll { $0 === connection }
+                }
+            } else if case .failed = state {
+                self?.queue.async {
+                    self?.sseClients.removeAll { $0 === connection }
+                }
+            }
+        }
+    }
+
+    func sendAndClose(_ text: String, connection: NWConnection) {
+        connection.send(content: text.data(using: .utf8), completion: .contentProcessed({ _ in
+            connection.cancel()
+        }))
+    }
+
+    func broadcast(event: String, data: String) {
+        let message = "event: \(event)\ndata: \(data)\n\n"
+        guard let messageData = message.data(using: .utf8) else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            for client in self.sseClients {
+                client.send(content: messageData, completion: .contentProcessed({ _ in }))
+            }
+        }
+    }
+
+    func broadcastNoteOn(note: UInt8, name: String) {
+        broadcast(event: "note_on", data: "{\"note\":\(note),\"name\":\"\(name)\"}")
+    }
+
+    func broadcastNoteOff(note: UInt8) {
+        broadcast(event: "note_off", data: "{\"note\":\(note)}")
+    }
+
+    func broadcastInstrument(name: String) {
+        broadcast(event: "instrument", data: "{\"name\":\"\(name)\"}")
+    }
+
+    func broadcastOctave(base: Int) {
+        broadcast(event: "octave", data: "{\"base\":\(base)}")
+    }
+
+    func broadcastAllNotesOff() {
+        broadcast(event: "all_notes_off", data: "{}")
+    }
+}
+
 // ─── Key Mapping ─────────────────────────────────────────────────────────────
 
 // Base mapping: QWERTY → chromatic semitones relative to C of the octave
@@ -386,6 +543,7 @@ class KeyboardPianoController {
     var pressedKeys: Set<UInt32> = []
     var baseOctave: Int = 3    // Bottom row starts at C3 by default
     var isRunning = true
+    let webServer = WebVisualizerServer()
 
     init(vendorID: Int, productID: Int, speakerUID: String?, keyboardName: String, speakerName: String) {
         self.keyboardName = keyboardName
@@ -465,6 +623,8 @@ class KeyboardPianoController {
                 engine.allNotesOff()
                 baseOctave += 1
                 print("⬆️  Octave shift: base = C\(baseOctave)")
+                webServer.broadcastAllNotesOff()
+                webServer.broadcastOctave(base: baseOctave)
             }
             return
         case KEY_ARROW_DOWN:
@@ -472,16 +632,21 @@ class KeyboardPianoController {
                 engine.allNotesOff()
                 baseOctave -= 1
                 print("⬇️  Octave shift: base = C\(baseOctave)")
+                webServer.broadcastAllNotesOff()
+                webServer.broadcastOctave(base: baseOctave)
             }
             return
         case KEY_ARROW_RIGHT:
             engine.nextInstrument()
+            webServer.broadcastInstrument(name: instruments[engine.currentInstrumentIndex].1)
             return
         case KEY_ARROW_LEFT:
             engine.prevInstrument()
+            webServer.broadcastInstrument(name: instruments[engine.currentInstrumentIndex].1)
             return
         case KEY_SPACE:
             engine.allNotesOff()
+            webServer.broadcastAllNotesOff()
             print("🔇 All notes off (damper)")
             return
         case KEY_ESC:
@@ -491,6 +656,7 @@ class KeyboardPianoController {
             let idx = Int(keyCode - KEY_F1)
             if idx < instruments.count {
                 engine.setInstrument(index: idx)
+                webServer.broadcastInstrument(name: instruments[engine.currentInstrumentIndex].1)
             }
             return
         default:
@@ -505,12 +671,14 @@ class KeyboardPianoController {
             print("🎵 \(name) (MIDI \(midiNote))")
             engine.noteOn(midiNote: midiNote)
             engine.activeNotes[UInt8(keyCode)] = midiNote
+            webServer.broadcastNoteOn(note: midiNote, name: name)
         }
     }
 
     func handleKeyUp(_ keyCode: UInt32) {
         if let midiNote = engine.activeNotes.removeValue(forKey: UInt8(keyCode)) {
             engine.noteOff(midiNote: midiNote)
+            webServer.broadcastNoteOff(note: midiNote)
         }
     }
 
@@ -551,6 +719,9 @@ class KeyboardPianoController {
         print("║                                                            ║")
         print("╚══════════════════════════════════════════════════════════════╝")
         print("")
+
+        // Start web visualizer server
+        webServer.start()
 
         // Graceful shutdown
         signal(SIGINT) { [/* capture nothing, static context */] _ in
