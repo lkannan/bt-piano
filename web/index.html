@@ -261,6 +261,89 @@
             min-height: 50px;
         }
 
+        /* ─── Learn Mode UI ─── */
+        .learn-controls {
+            display: flex;
+            gap: 15px;
+            margin: 15px 0;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .btn {
+            background: rgba(255,255,255,0.1);
+            border: 1px solid rgba(255,255,255,0.2);
+            color: #fff;
+            padding: 8px 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            transition: all 0.2s;
+            font-family: inherit;
+        }
+
+        .btn:hover { background: rgba(255,255,255,0.15); }
+        .btn.active {
+            background: linear-gradient(135deg, #667eea, #764ba2);
+            border-color: #764ba2;
+        }
+
+        select.btn {
+            appearance: none;
+            padding-right: 30px;
+            background-image: url("data:image/svg+xml;charset=US-ASCII,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22292.4%22%20height%3D%22292.4%22%3E%3Cpath%20fill%3D%22%23FFFFFF%22%20d%3D%22M287%2069.4a17.6%2017.6%200%200%200-13-5.4H18.4c-5%200-9.3%201.8-12.9%205.4A17.6%2017.6%200%200%200%200%2082.2c0%205%201.8%209.3%205.4%2012.9l128%20127.9c3.6%203.6%207.8%205.4%2012.8%205.4s9.2-1.8%2012.8-5.4L287%2095c3.5-3.5%205.4-7.8%205.4-12.8%200-5-1.9-9.2-5.5-12.8z%22%2F%3E%3C%2Fsvg%3E");
+            background-repeat: no-repeat;
+            background-position: right 12px top 50%;
+            background-size: 10px auto;
+        }
+        
+        select.btn option { background: #1a1a1a; }
+
+        .learn-progress {
+            display: none;
+            width: 90%;
+            max-width: 600px;
+            margin: 0 auto 20px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 10px;
+            padding: 15px 20px;
+            text-align: center;
+        }
+
+        .learn-progress.visible { display: block; }
+
+        .target-note-display {
+            font-size: 2rem;
+            font-weight: 700;
+            color: #22c55e;
+            margin: 10px 0;
+            letter-spacing: 2px;
+        }
+
+        .stats {
+            display: flex;
+            justify-content: space-around;
+            color: #888;
+            font-size: 0.9rem;
+        }
+
+        /* Target Key Highlighting */
+        .white-key.target { border: 2px solid #22c55e; box-shadow: inset 0 0 15px rgba(34,197,94,0.4); }
+        .black-key.target { border: 2px solid #22c55e; box-shadow: inset 0 0 15px rgba(34,197,94,0.4); }
+        
+        .white-key.target::before, .black-key.target::before {
+            content: ''; position: absolute; bottom: -12px; left: 50%; transform: translateX(-50%);
+            width: 40px; height: 16px; background: radial-gradient(ellipse, rgba(34,197,94,0.8) 0%, transparent 70%);
+            pointer-events: none;
+        }
+        
+        /* Mistake Flash */
+        @keyframes flashRed {
+            0% { background-color: rgba(239, 68, 68, 0.3); }
+            100% { background-color: transparent; }
+        }
+        body.mistake { animation: flashRed 0.3s ease-out; }
+
         .note-history .label {
             font-size: 0.7rem;
             color: #555;
@@ -323,6 +406,16 @@
     <div class="header">
         <h1>🎹 BT Piano</h1>
         <div class="subtitle">Bluetooth Keyboard Visualizer</div>
+        <div class="learn-controls">
+            <button id="btn-free-play" class="btn active" onclick="setMode('free')">Free Play</button>
+            <button id="btn-learn" class="btn" onclick="setMode('learn')">Learn to Play</button>
+            <select id="song-select" class="btn" style="display: none;" onchange="loadSong()">
+                <option value="twinkle">Twinkle Twinkle</option>
+                <option value="mary">Mary Had a Little Lamb</option>
+                <option value="joy">Ode to Joy</option>
+                <option value="jingle">Jingle Bells</option>
+            </select>
+        </div>
     </div>
 
     <div class="status-bar">
@@ -334,6 +427,15 @@
         <div class="status-item">
             <span class="status-label">Octave:</span>
             <span class="status-value" id="octave-value">3</span>
+        </div>
+    </div>
+
+    <div id="learn-panel" class="learn-progress">
+        <div>Next Note to Play:</div>
+        <div id="target-note" class="target-note-display">C4</div>
+        <div class="stats">
+            <span id="learn-progress-text">Progress: 0 / 10</span>
+            <span id="learn-accuracy">Accuracy: 100%</span>
         </div>
     </div>
 
@@ -362,6 +464,42 @@
     </div>
 
     <script>
+        // ─── Song Library ───
+        const songs = {
+            twinkle: {
+                name: "Twinkle Twinkle Little Star",
+                baseOctave: 4,
+                notes: ["C4", "C4", "G4", "G4", "A4", "A4", "G4", "F4", "F4", "E4", "E4", "D4", "D4", "C4",
+                        "G4", "G4", "F4", "F4", "E4", "E4", "D4", "G4", "G4", "F4", "F4", "E4", "E4", "D4",
+                        "C4", "C4", "G4", "G4", "A4", "A4", "G4", "F4", "F4", "E4", "E4", "D4", "D4", "C4"]
+            },
+            mary: {
+                name: "Mary Had a Little Lamb",
+                baseOctave: 4,
+                notes: ["E4", "D4", "C4", "D4", "E4", "E4", "E4", "D4", "D4", "D4", "E4", "G4", "G4",
+                        "E4", "D4", "C4", "D4", "E4", "E4", "E4", "E4", "D4", "D4", "E4", "D4", "C4"]
+            },
+            joy: {
+                name: "Ode to Joy",
+                baseOctave: 4,
+                notes: ["E4", "E4", "F4", "G4", "G4", "F4", "E4", "D4", "C4", "C4", "D4", "E4", "E4", "D4", "D4",
+                        "E4", "E4", "F4", "G4", "G4", "F4", "E4", "D4", "C4", "C4", "D4", "E4", "D4", "C4", "C4"]
+            },
+            jingle: {
+                name: "Jingle Bells",
+                baseOctave: 4,
+                notes: ["E4", "E4", "E4", "E4", "E4", "E4", "E4", "G4", "C4", "D4", "E4",
+                        "F4", "F4", "F4", "F4", "F4", "E4", "E4", "E4", "E4", "E4", "D4", "D4", "E4", "D4", "G4"]
+            }
+        };
+
+        // ─── App State ───
+        let mode = 'free'; // 'free' | 'learn'
+        let currentSong = null;
+        let songIndex = 0;
+        let mistakes = 0;
+        let totalAttempts = 0;
+
         // ─── Piano Key Generation ───
         const noteNames = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
         const whiteNotes = [0, 2, 4, 5, 7, 9, 11]; // C D E F G A B
@@ -445,9 +583,93 @@
             }
 
             document.getElementById('octave-value').textContent = baseOctave;
+            if (mode === 'learn') updateLearnTarget(); // Restore target highlight if shifting octaves
         }
 
         buildPiano(3);
+
+        // ─── Learn Mode Logic ───
+        function setMode(newMode) {
+            mode = newMode;
+            document.getElementById('btn-free-play').className = mode === 'free' ? 'btn active' : 'btn';
+            document.getElementById('btn-learn').className = mode === 'learn' ? 'btn active' : 'btn';
+            document.getElementById('song-select').style.display = mode === 'learn' ? 'inline-block' : 'none';
+            document.getElementById('learn-panel').className = mode === 'learn' ? 'learn-progress visible' : 'learn-progress';
+            
+            clearTarget();
+            if (mode === 'learn') loadSong();
+        }
+
+        function loadSong() {
+            const songId = document.getElementById('song-select').value;
+            currentSong = songs[songId];
+            songIndex = 0;
+            mistakes = 0;
+            totalAttempts = 0;
+            updateLearnUI();
+        }
+
+        function clearTarget() {
+            document.querySelectorAll('.target').forEach(el => el.classList.remove('target'));
+        }
+
+        function getMidiNoteFromName(noteName) {
+            const name = noteName.slice(0, -1);
+            const octave = parseInt(noteName.slice(-1));
+            const semitone = noteNames.indexOf(name);
+            return (octave + 1) * 12 + semitone;
+        }
+
+        function updateLearnTarget() {
+            clearTarget();
+            if (!currentSong || songIndex >= currentSong.notes.length) return;
+            
+            const targetNoteName = currentSong.notes[songIndex];
+            const targetMidi = getMidiNoteFromName(targetNoteName);
+            const keyEl = keyElements[targetMidi];
+            
+            if (keyEl) {
+                keyEl.classList.add('target');
+            }
+        }
+
+        function updateLearnUI() {
+            const targetEl = document.getElementById('target-note');
+            
+            if (songIndex >= currentSong.notes.length) {
+                targetEl.textContent = "🎉 Song Complete!";
+                targetEl.style.color = "#a855f7";
+                clearTarget();
+            } else {
+                targetEl.textContent = currentSong.notes.slice(songIndex, songIndex + 4).join("  →  ");
+                targetEl.style.color = "#22c55e";
+                updateLearnTarget();
+            }
+
+            document.getElementById('learn-progress-text').textContent = `Progress: ${songIndex} / ${currentSong.notes.length}`;
+            let acc = totalAttempts === 0 ? 100 : Math.round(((totalAttempts - mistakes) / totalAttempts) * 100);
+            document.getElementById('learn-accuracy').textContent = `Accuracy: ${acc}%`;
+        }
+
+        function handleLearnNote(midiNote, noteName) {
+            if (songIndex >= currentSong.notes.length) return; // Done
+
+            totalAttempts++;
+            const targetMidi = getMidiNoteFromName(currentSong.notes[songIndex]);
+
+            if (midiNote === targetMidi) {
+                // Correct
+                songIndex++;
+            } else {
+                // Incorrect
+                mistakes++;
+                document.body.classList.remove('mistake');
+                void document.body.offsetWidth; // reset anim
+                document.body.classList.add('mistake');
+                setTimeout(() => document.body.classList.remove('mistake'), 300);
+            }
+            updateLearnUI();
+        }
 
         // ─── SSE Connection ───
         let noteCount = 0;
@@ -497,6 +719,11 @@
                 // Trim history
                 while (historyEl.children.length > maxHistory) {
                     historyEl.removeChild(historyEl.firstChild);
+                }
+
+                // Handle Learn Mode validation
+                if (mode === 'learn') {
+                    handleLearnNote(midiNote, noteName);
                 }
             });
 
